@@ -136,6 +136,105 @@ static R23Tail4Reader pick(const V4Layout & L) {
     }
 }
 
+// G9_T4_SWIGLU: the up matrix with k_swiglu_q8 in the epilogue. Same item loop as k_r23_tail4 (same acc bits), then for each
+// row t of the item: h = silu(g) * u with g from the gate launch's output, as q8_1 (q8_1_store's formula and reductions)
+// straight into the down projection's input; the up floats are never written and k_swiglu_q8 does not run.
+// A row's 32-groups are the 32-lane halves of a wave (column rg * 64 + lane).
+template <int R> static __device__ __forceinline__ int ror_i(int x) { return __builtin_amdgcn_update_dpp(0, x, 0x120 + R, 0xf, 0xf, false); }
+
+template <ggml_type T, int K, bool ASM>
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(ASM ? 3 : 4)))
+k_r23_tail4_sw(const uint8_t * __restrict__ W, const int2 * __restrict__ items, const int * __restrict__ y,
+               const float * __restrict__ gp, block_q8_1 * __restrict__ hq) {
+    constexpr int N = rows<K>, G = g_of(BS<T>), nsb = K / (256 * G), stride = words<T> * 256;
+    const int2 it = items[blockIdx.y];
+    const int nr = it.x >> 16;
+    if (!nr) return; // (0,0) filler
+    const int e = it.x & 0xffff, lane = threadIdx.x % 64;
+    const int rg = blockIdx.x * 4 + __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+    const uint8_t * base = W + ((size_t) e * (N / 64) + rg) * (nsb * stride);
+    const CAS int * y0 = (const CAS int *) y + (size_t) it.y * (K / 32 * 9);
+    float acc[16] = {};
+#pragma unroll 1
+    for (int j = 0; j < nsb; ++j) {
+        const uint8_t * sb = base + j * stride;
+        const CAS int * yj = y0 + j * G * 8 * 9;
+        block<T, K, 0, ASM>(sb, lane, yj, nr, acc);
+        if constexpr (G == 2) block<T, K, 1, ASM>(sb, lane, yj, nr, acc);
+    }
+    const int k = rg * 64 + lane;
+    const float * g = gp + (size_t) it.y * N + k;
+    block_q8_1 * h = hq + (size_t) it.y * (N / 32) + k / 32;
+    // 4 rows at a time (rows >= nr: row 0's values, not stored) so the loads, exps, divides and lane exchanges overlap;
+    // max / sum over each 32-lane half: row_ror 8, 4, 2, 1 inside 16-lane rows, then the other row (exact in any order)
+#pragma unroll
+    for (int t0 = 0; t0 < 16; t0 += 4) {
+        if (t0 >= nr) break;
+        float v[4], am[4], d[4];
+        int qs[4], sm[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const float gg = g[(size_t) (t0 + u < nr ? t0 + u : 0) * N];
+            v[u] = (gg / (1.0f + expf(-gg))) * acc[t0 + u];
+            am[u] = fabsf(v[u]);
+        }
+        // amax >= 0: the largest bit pattern is the largest value (fmaxf's result for any non-NaN input)
+        int ab[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) ab[u] = __float_as_int(am[u]);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) ab[u] = max(ab[u], ror_i<8>(ab[u]));
+#pragma unroll
+        for (int u = 0; u < 4; ++u) ab[u] = max(ab[u], ror_i<4>(ab[u]));
+#pragma unroll
+        for (int u = 0; u < 4; ++u) ab[u] = max(ab[u], ror_i<2>(ab[u]));
+#pragma unroll
+        for (int u = 0; u < 4; ++u) ab[u] = max(ab[u], ror_i<1>(ab[u]));
+#pragma unroll
+        for (int u = 0; u < 4; ++u) am[u] = __int_as_float(max(ab[u], __shfl_xor(ab[u], 16, 32)));
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            d[u] = am[u] / 127.0f;
+            const int8_t q = am[u] == 0.0f ? 0 : roundf(v[u] / d[u]);
+            qs[u] = q; sm[u] = q;
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) sm[u] += ror_i<8>(sm[u]);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) sm[u] += ror_i<4>(sm[u]);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) sm[u] += ror_i<2>(sm[u]);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) sm[u] += ror_i<1>(sm[u]);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) sm[u] += __shfl_xor(sm[u], 16, 32);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            if (t0 + u >= nr) break;
+            block_q8_1 * b = h + (size_t) (t0 + u) * (N / 32);
+            b->qs[k % 32] = (int8_t) qs[u];
+            if (k % 32 == 0) b->ds = make_half2(d[u], d[u] * sm[u]);
+        }
+    }
+}
+
+template <ggml_type T, int K>
+static bool sw_launch(const V4Layout & L, const uint8_t * W, const int * items, int n, const void * y, const float * gp,
+                      void * hq, hipStream_t stream) {
+    constexpr int N = rows<K>, G = g_of(BS<T>), nsb = K / (256 * G);
+    constexpr size_t rgb = nsb * words<T> * 256;
+    if (L.K != K || L.N != N || L.n_rg != N / 64 || L.blck != 256 || L.bs != BS<T> || L.g != G ||
+        L.W != words<T> || L.nsb_full != nsb || L.rg_bytes != rgb || L.mat_bytes != rgb * (N / 64)) return false;
+    static const bool asm_ = T != GGML_TYPE_Q6_K && !(getenv("G9_TAIL4_ASM") && !strcmp(getenv("G9_TAIL4_ASM"), "0"));
+    for (int i = 0; i < n; i += 65535) {
+        const dim3 grid(N / 64 / 4, (unsigned) std::min(65535, n - i));
+        const int2 * it = (const int2 *) items + i;
+        if (!asm_) k_r23_tail4_sw<T, K, false><<<grid, 256, 0, stream>>>(W, it, (const int *) y, gp, (block_q8_1 *) hq);
+        else if constexpr (T != GGML_TYPE_Q6_K) k_r23_tail4_sw<T, K, true><<<grid, 256, 0, stream>>>(W, it, (const int *) y, gp, (block_q8_1 *) hq);
+    }
+    return true;
+}
+
 } // namespace tail4
 
 bool r23_tail4_plan(const DevMat * const weights[3], const int nc[3], int E, int F, int ne, R23Tail4Reader readers[3]) {
@@ -152,6 +251,20 @@ bool r23_tail4_plan(const DevMat * const weights[3], const int nc[3], int E, int
         if (!readers[j]) return false;
     }
     return true;
+}
+
+// G9_T4_SWIGLU (default 1): the up launch of a tail4 layer with k_swiglu_q8 fused (k_r23_tail4_sw). Only when
+// the tail4 gate tune is on and the up matrix has a tail4 layout and is not merged with the gate. False: nothing launched.
+bool r23_tail4_up_swiglu(const DevMat & Wu, const int * items, int n, const void * y, const float * gp, void * hq, hipStream_t stream) {
+    static const bool on = !getenv("G9_T4_SWIGLU") || atoi(getenv("G9_T4_SWIGLU")) != 0;
+    const auto & L = Wu.L;
+    if (!on || L.K != 2048) return false;
+    switch (L.type) {
+        case GGML_TYPE_Q4_K: return tail4::sw_launch<GGML_TYPE_Q4_K, 2048>(L, Wu.d, items, n, y, gp, hq, stream);
+        case GGML_TYPE_Q5_K: return tail4::sw_launch<GGML_TYPE_Q5_K, 2048>(L, Wu.d, items, n, y, gp, hq, stream);
+        case GGML_TYPE_Q6_K: return tail4::sw_launch<GGML_TYPE_Q6_K, 2048>(L, Wu.d, items, n, y, gp, hq, stream);
+        default: return false;
+    }
 }
 
 } // namespace g9

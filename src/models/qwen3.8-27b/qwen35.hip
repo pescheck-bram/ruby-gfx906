@@ -4485,8 +4485,32 @@ void Qwen35::layer_moe(int il, int nt) {
                 else mv_mmq_items(*Wm[j], mi.it[j], mi.imax[j], y, ys, out, os, st_);
             };
             run(0, myq_.p, E / QK8, gp, GS);
+            // tail4 up launch with k_swiglu_q8 in its epilogue (same bits; G9_T4_SWIGLU=0: as before).
+            // G9_T4_SWIGLU_CHECK=1: also the old path, byte compare of the q8_1 rows (first chunk of >= 8192 rows of each layer, stderr)
+            static const bool t4chk = getenv("G9_T4_SWIGLU_CHECK") && atoi(getenv("G9_T4_SWIGLU_CHECK")) != 0;
+            const bool t4sw = tail4 && !rs && GS == F && Fr == F &&
+                              r23_tail4_up_swiglu(Wu, mi.it[1], mi.imax[1], myq_.p, gp, hql, st_);
+            int nrow = 0;
+            if (t4sw && t4chk && !t4chk_.count(il)) {
+                G9_CK(hipMemcpyAsync(&nrow, cn, 4, hipMemcpyDeviceToHost, st_));
+                G9_CK(hipStreamSynchronize(st_));
+            }
+            if (nrow >= 8192 && t4chk_.insert(il).second) {   // a full chunk
+                const size_t nb = (size_t) nrow * (F / 32) * sizeof(block_q8_1);
+                std::vector<uint8_t> a(nb), b(nb);
+                G9_CK(hipMemcpy(a.data(), hql, nb, hipMemcpyDeviceToHost));
+                run(1, myq_.p, E / QK8, up, GS);
+                k_swiglu_q8<<<dim3((Fr + 255) / 256, row_limit), 256, 0, st_>>>(gp, up, Fr, GS, hql, cn);
+                G9_CK(hipStreamSynchronize(st_));
+                G9_CK(hipMemcpy(b.data(), hql, nb, hipMemcpyDeviceToHost));
+                size_t nd = 0;
+                for (size_t i = 0; i < nb; ++i) nd += a[i] != b[i];
+                fprintf(stderr, "t4 swiglu check blk %d: %d rows, %zu bytes, %zu differ\n", il, nrow, nb, nd);
+            }
+            if (!t4sw) {
             if (!mrg) run(1, myq_.p, E / QK8, up, GS);
             k_swiglu_q8<<<dim3((Fr + 255) / 256, row_limit), 256, 0, st_>>>(gp, up, Fr, GS, hql, cn);
+            }
             hjoin(row_limit);
             run(2, mhq_.p, F / QK8, mdn_.as<float>(), Er);
             srow = srw;

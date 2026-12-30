@@ -412,6 +412,7 @@ private:
     int mrows_max_ = 0, mnb_ = 0;
     bool moe_check_ = false;               // G9_MOE_CHECK=1 (debug): grouped expert matvecs vs one mv_q8 an expert, first decode step
     std::set<int> moe_checked_;            // the layers G9_MOE_CHECK has checked
+    std::set<int> t4chk_;                  // the layers G9_T4_SWIGLU_CHECK has checked
     struct SlotState {                     // a parked slot's sequence state (the current slot's lives in the members)
         std::vector<DevBuf> kv_k, kv_v, ssm, conv;
         DevBuf hpend, cl, alt_cl;          // alt_cl: layer split, the far card's commit table
