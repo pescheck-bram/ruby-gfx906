@@ -131,6 +131,8 @@ public:
     void load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s);
     size_t bytes_used() const { return used_; }
     size_t entries() const { return items_.size(); }
+    // pins free chunks up to `bytes` (within the budget) ahead of the first put; returns the bytes pinned
+    size_t reserve(size_t bytes);
 
 private:
     struct Chunks { std::vector<uint8_t *> c; size_t bytes = 0; };

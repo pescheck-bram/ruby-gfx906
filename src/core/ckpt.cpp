@@ -242,6 +242,25 @@ void ConvArchive::give(Chunks & c) {
     c.bytes = 0;
 }
 
+// The first put of a conversation would otherwise pin its chunks with hipHostMalloc right before the next prompt is
+// read: 131K tokens (3.6 GB) took 455 ms where copying into chunks already pinned takes about 140 ms.
+size_t ConvArchive::reserve(size_t bytes) {
+    size_t got = 0;
+    while (pinned_ + chunk_ <= std::min(bytes, budget_)) {
+        if (ckpt_pool_on()) {
+            const long long room = ckpt_pool_room();
+            if (room >= 0 && room < (long long) chunk_ + G9_PINNED_SPARE) break;
+        }
+        uint8_t * p = nullptr;
+        const hipError_t err = hipHostMalloc((void **) &p, chunk_);
+        if (err != hipSuccess) { (void) hipGetLastError(); break; }
+        free_.push_back(p);
+        pinned_ += chunk_;
+        got += chunk_;
+    }
+    return got;
+}
+
 bool ConvArchive::take(size_t bytes, Chunks & out) {
     const size_t need = (bytes + chunk_ - 1) / chunk_;
     if ((out.c.size() + need) * chunk_ > budget_) return false;

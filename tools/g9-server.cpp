@@ -482,6 +482,20 @@ public:
                 arch_ = std::make_unique<ConvArchive>(chat_resume_mb << 20, S_[0].ck->bytes_per_checkpoint());
                 fprintf(stderr, "g9-server: chat resume: up to %zu MB of host RAM for conversations slots let go (%.0f MB state a checkpoint)\n",
                         chat_resume_mb, S_[0].ck->bytes_per_checkpoint() / 1048576.0);
+                // G9_CHAT_RESUME_PIN (MB, or auto): pinned up front, so that the first conversations a slot lets go are
+                // copied into chunks already pinned (pinning them on the way takes longer than the copy). auto: one
+                // conversation of the whole context with 4 checkpoints. Default 0: pin on first use.
+                size_t pin = 0;
+                if (const char * e = getenv("G9_CHAT_RESUME_PIN"); e && !strcmp(e, "auto")) {
+                    for (auto & r : m_->seq_regions(n_ctx_)) pin += r.bytes;
+                    pin += 4 * S_[0].ck->bytes_per_checkpoint();
+                } else if (e) pin = (size_t) std::max(0, atoi(e)) << 20;
+                if (pin) {
+                    const auto tp = clk::now();
+                    const size_t got = arch_->reserve(pin);
+                    fprintf(stderr, "g9-server: chat resume: %.0f MB pinned ahead in %.0f ms\n", got / 1048576.0,
+                            std::chrono::duration<double, std::milli>(clk::now() - tp).count());
+                }
             } else fprintf(stderr, "g9-server: chat resume off: host KV or a split (the KV rows are not one card's)\n");
         }
         warmup();
