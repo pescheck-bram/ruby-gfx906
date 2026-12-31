@@ -337,6 +337,12 @@ public:
 static int draft_vocab = 0;
 static bool spec_on = true;   // MtpSettings::spec: off when the depth is a head file's
 static float mtp_gap = 0;
+// G9_MTP_GAP0 (unset: the gap): the gap of a cycle's first draft alone, i.e. whether a second draft is made. A second draft costs
+// one head step and the verify's third column (~1.5 ms of a ~9 ms cycle on an MI50), so it pays at a much lower chance than the
+// third and fourth. Used while the reply's running acceptance of first drafts (SpecCtl::a0) is at least G9_MTP_GAP0_ACC (0.65).
+// It only picks drafts, from the head's own logits and the tokens so far: the replies are the same.
+static const float mtp_gap0 = getenv("G9_MTP_GAP0") ? (float) atof(getenv("G9_MTP_GAP0")) : -1.0f;
+static const float mtp_gap0_acc = getenv("G9_MTP_GAP0_ACC") ? (float) atof(getenv("G9_MTP_GAP0_ACC")) : 0.65f;
 // G9_PNXT_A (default 2; 0: off; layer split, one reply writing): the overlapped verifies of Qwen35::spec_far. While the far card runs verify k,
 // the idle home card drafts on past k's drafts; when the first of those (the guess at the token after k) leads by
 // G9_PNXT_A_GAP, verify k + 1 (it and at least one more draft, further ones while the last leads by G9_PNXT_C_GAP) starts on the
@@ -1517,15 +1523,17 @@ private:
         SpecCtl & ctl = S.ctl;
         // gap g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
         const float gap = mtp_gap;
+        const float gap0 = gap > 0 && mtp_gap0 >= 0 && ctl.a0 >= mtp_gap0_acc ? mtp_gap0 : gap;   // the first draft's (G9_MTP_GAP0)
         int32_t tk2[2]; float tv2[2], ld[Qwen35::NMAX] = {};   // ld: each head draft's lead
         const bool rerank = pen_drafts(S);
         m.mtp_short = !rerank;   // the re-ranking reads logits of tokens the shortlist may not hold
         auto draft = [&](const float * lg, int k) {
-            if (rerank) return pen_draft(S, lg, d, k, gap);
+            const float g = k == 0 ? gap0 : gap;
+            if (rerank) return pen_draft(S, lg, d, k, g);
             if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
             m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
             ld[k] = tv2[0] - tv2[1];
-            return ld[k] >= gap;
+            return ld[k] >= g;
         };
         // lookup drafts over cur then y (spec_ctl.h; G9_NGRAM): fixed tokens like the MTP head's, so the accept rules
         // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)

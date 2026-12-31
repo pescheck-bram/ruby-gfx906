@@ -60,7 +60,7 @@ this head is in use; each one can be overridden:
 The docker image passes `--mtp auto`: the head file's depth, else 1 (Qwen4: 2, see below; Qwen3.8-27B: 3, with gap 2). A model's
 built-in head keeps the same defaults (depth 1 in docker, Qwen4 2, Qwen3.8-27B 3; `--mtp` off in g9-server and g9-gen unless given). In g9-gen the head's depth
 applies to greedy runs (`--temp 0`), since its MTP path is greedy only. g9-server drafts with MTP for sampled
-requests too; the gap applies to greedy requests.
+requests too, and the gap applies to them as well: a draft there is the head's best token, kept when the sampler draws it.
 
 MTP stays lossless with the new head: the verify step checks every draft, so the output is what the model picks
 without MTP.
