@@ -43,7 +43,9 @@
 #include "flint_spec.h"
 #include "text.h"
 #include "ckpt.h"
+#include "shared_archive.h"
 #include "img_ident.h"
+#include "hash/hash.h"
 #include "vision.h"
 #include "g9-stream.h"
 #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
@@ -77,6 +79,7 @@
 #include <cstdlib>
 #include <atomic>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <condition_variable>
 #include <deque>
 #include <thread>
@@ -389,6 +392,44 @@ static size_t vision_reserve_extra() {
     return e ? (size_t) std::max(0, atoi(e)) * ((size_t) 1 << 20) : ((size_t) 512 << 20);
 }
 static int chat_resume_min = 512;
+// G9_CHAT_SHARE=FILE (default off), G9_CHAT_SHARE_MB (default 16384, the whole file): conversations in one shared memory file
+// for several servers on this host, a process a card (SharedArchive). A slot stores its conversation once its reply is sent
+// and nothing waits; a chat that comes to another card is restored there instead of read again.
+static std::string chat_share;
+static size_t chat_share_mb = 16384;
+// A file's part of the share's ident: size, time and a hash of its head and of samples through it (not of all its GBs)
+static std::string share_file_ident(const std::string & path) {
+    struct stat st{};
+    FILE * f = path.empty() || stat(path.c_str(), &st) != 0 ? nullptr : fopen(path.c_str(), "rb");
+    if (!f) return path + ":none";
+    uint64_t h = 1469598103934665603ull;
+    std::vector<unsigned char> b((size_t) 1 << 20);
+    auto add = [&](off_t at, size_t n) {
+        if (fseeko(f, at, SEEK_SET) != 0) return;
+        n = fread(b.data(), 1, n, f);
+        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    };
+    add(0, b.size());
+    for (int i = 1; i <= 64; ++i) add((off_t) (st.st_size / 65 * i), 4096);
+    fclose(f);
+    char o[96];
+    snprintf(o, sizeof o, ":%lld:%lld.%09ld:%016llx", (long long) st.st_size, (long long) st.st_mtim.tv_sec, (long) st.st_mtim.tv_nsec, (unsigned long long) h);
+    return path.substr(path.find_last_of('/') + 1) + o;
+}
+// Every G9_ setting but those that cannot change a stored byte: one too many only means not shared, one too few wrong replies
+static std::string share_env_ident() {
+    std::vector<std::string> v;
+    for (char ** e = environ; e && *e; ++e) {
+        const std::string x = *e, k = x.substr(0, x.find('='));
+        if (k.rfind("G9_", 0) != 0 || k.rfind("G9_CHAT_", 0) == 0 || k == "G9_SPEC_TRACE" || k == "G9_SLOW_MS" || k == "G9_CKPT_HOST_MB" ||
+            (k.size() > 4 && k.compare(k.size() - 4, 4, "_LOG") == 0)) continue;
+        v.push_back(x);
+    }
+    std::sort(v.begin(), v.end());
+    std::string o;
+    for (auto & x : v) o += x + "\n";
+    return o;
+}
 
 // Live per-slot telemetry for GET /slots (llama-server compatible, lock-free and per-Engine so --cards does not collide).
 struct LiveSlot {
@@ -498,6 +539,7 @@ public:
                 }
             } else fprintf(stderr, "g9-server: chat resume off: host KV or a split (the KV rows are not one card's)\n");
         }
+        if (!chat_share.empty()) open_share(mtp_file, kv_type, dev, replicas);
         warmup();
         for (int h : {0, 1}) { pl_ms_[h].assign(n_slots + 1, 0); pl_n_[h].assign(n_slots + 1, 0); }
         if (mtp_d_ > 0) for (auto & S : S_) S.hb.alloc((size_t) HBC * m_->h_width() * 4);
@@ -654,6 +696,9 @@ private:
         bool in_model = false;                    // ph points into the model's h_n rows (until another call)
         double mt_ms[2] = {0, 0}, mt_tok[2] = {0, 0}; int mt_n[2] = {0, 0};   // MTP cycles (alone, beside the reader): running mean time and tokens, cycles timed
         size_t mtp_n = 0;                         // leading tokens of cur whose MTP state (MTP KV, pending h) is current
+        SharedArchive::Origin org;                // chat share: rows [0, org.n) are bit for bit that entry's (none: n 0)
+        bool share_due = false;                   // chat share: its reply is sent, its conversation not stored yet
+        size_t sys_n = 0, tool_n = 0;             // where its last prompt's own checkpoints are (GenReq::sys_end, tool_prefix)
         size_t prompt_n = 0;                      // the length of the prompt the slot read last (cur past it: its reply)
         bool done = false;
         int32_t y = -1;                           // the last token emitted, not yet fed
@@ -770,6 +815,7 @@ private:
             live_[s].n_prompt_cache.store(S.scope ? 0 : (int) S.cur.size(), std::memory_order_relaxed);
             live_[s].processing.store(false, std::memory_order_release);
         }
+        S.share_due = shared_ && !S.scope && !j.r.scope && !S.aside && j.r.imgs.empty() && j.err.empty() && !S.dirty;
         S.job.reset();
         S.smp.reset();
         S.used = ++tick_;
@@ -830,6 +876,7 @@ private:
         out.n_prompt = N;
         gone_check(s);   // before anything of the slot changes
         S.kept = 0;
+        S.share_due = false;
         S.max_new = j.gen0 + std::min(j.r.max_tokens - j.gen0, room_left(n_ctx_, N));
         if (j.gen0) out.n_prompt = j.n_prompt0;
         else if (j.r.think_room && j.r.think_end >= 0 && j.r.logprobs < 0) {
@@ -870,7 +917,7 @@ private:
         S.bl_ok = false; S.in_model = false; S.pt.clear();
         // chat resume: the request leaves the slot's conversation, whose rows past L are about to be rewritten
         std::unique_lock<std::mutex> al(arch_mu_, std::defer_lock);   // the reader and the decoding side share the archive
-        if (arch_ && (!S.scope || !j.r.scope)) al.lock();
+        if ((arch_ || shared_) && (!S.scope || !j.r.scope)) al.lock();
         // G9_ARCH_TAIL=0 (default 1 = skip): a prompt that keeps all of the slot's last prompt and leaves it only in the
         // reply the slot wrote (an agent's next turn whose history re-tokenizes the reply differently) does not archive the
         // conversation: what it would keep past this prompt is that one reply, which the client has just replaced, and the
@@ -878,7 +925,7 @@ private:
         // on this slot still archives this one, as before.
         static const bool arch_tail = !getenv("G9_ARCH_TAIL") || atoi(getenv("G9_ARCH_TAIL")) != 0;
         const bool tail_only = arch_tail && S.scope == j.r.scope && S.prompt_n > 0 && L + 1 >= S.prompt_n && L < S.cur.size();
-        if (arch_ && !S.scope && L < S.cur.size() && !tail_only) archive(s, S, L, m);
+        if (arch_ && !S.scope && L < S.cur.size() && !tail_only && !share_has(S)) archive(s, S, L, m);
         g9cache::assign(S, j.r.scope);   // another session's: all of it goes. A request that left before this changed nothing
         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
         // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
@@ -889,30 +936,41 @@ private:
         std::vector<int32_t> pre;
         if (rewind) pre.assign(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
         // chat resume: a kept conversation that covers more of T than this slot can give
-        bool resumed = false;
-        if (arch_ && !S.scope && j.r.imgs.empty()) {
+        bool resumed = false, lost = false;
+        auto resume = [&](size_t ak) {   // rows [0, ak) and the state after them have just been copied in
+            m.set_n_past((int) ak);
+            m.restore_checkpoint_prefix(T.data(), (int) ak);
+            m.seq_restored((int) ak);   // text rows: position offset 0, also in the pool positions of a slot that read an image
+            S.ck->clear();   // the slot's checkpoints were taken over the rows just replaced
+            m.prepare_checkpoint();
+            S.ck->save(std::vector<int32_t>(T.begin(), T.begin() + ak), st);
+            S.cur.assign(T.begin(), T.begin() + ak);
+            S.mtp_n = mtp_d_ > 0 ? ak : 0;
+            L = ak;
+            resumed = true;
+        };
+        if (shared_ && !S.scope && j.r.imgs.empty()) {   // first: only when it beats the slot and the archive
+            ConvArchive::Ref ar;
+            const size_t have = std::max(rewind ? S.ck->longest(pre) : L, arch_ ? arch_->find(T, (size_t) N - 1, ar) : 0);
+            const size_t ak = share_restore(s, S, T, have, m, lost);
+            if (ak) resume(ak);
+        }
+        if (arch_ && !resumed && !lost && !S.scope && j.r.imgs.empty()) {
             ConvArchive::Ref ref;
             const size_t ak = arch_->find(T, (size_t) N - 1, ref);
             std::vector<StateRegion> rows;
             if (ak > (rewind ? S.ck->longest(pre) : L) && !(rows = m.seq_regions((int) ak)).empty()) {
                 const auto ta = clk::now();
+                S.org = {};   // the rows are the archive's from here on
                 arch_->load(ref, rows, m.state_regions(), st);
-                m.set_n_past((int) ak);
-                m.restore_checkpoint_prefix(T.data(), (int) ak);
-                m.seq_restored((int) ak);   // text rows: position offset 0, also in the pool positions of a slot that read an image
-                S.ck->clear();   // the slot's checkpoints were taken over the rows just replaced
-                m.prepare_checkpoint();
-                S.ck->save(std::vector<int32_t>(T.begin(), T.begin() + ak), st);
-                S.cur.assign(T.begin(), T.begin() + ak);
-                S.mtp_n = mtp_d_ > 0 ? ak : 0;
-                L = ak;
-                resumed = true;
+                resume(ak);
                 fprintf(stderr, "g9-server: slot %d: chat resume: %zu tokens restored from host RAM in %.1f ms\n",
                         s, ak, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
             }
         }
         if (al.owns_lock()) al.unlock();
-        if (!resumed && rewind) {
+        if (!resumed && (rewind || lost)) {
+            if (lost) pre.clear();   // a restore failed half-way: from a cleared state
             const size_t rr = S.ck->restore_longest(pre, st);
             if (rr == 0) m.reset();
             m.set_n_past((int) rr);
@@ -925,6 +983,7 @@ private:
         }
         out.n_reused = j.gen0 ? j.n_reused0 : (int) L;
         if (S.scope || ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
+        if (S.org.n > L) S.org.n = share_floor(L);   // every row from L on is written again: by this read, then by the reply
         S.dirty = true;   // until the prompt is read
         auto & ls = live_[s];
         ls.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -1011,6 +1070,7 @@ private:
         if (S.sfx.indexed) S.sfx.reset();
         if (S.alt_sfx.indexed) S.alt_sfx.reset();
         S.prompt_n = T.size();
+        S.sys_n = (size_t) std::max(0, j.r.sys_end); S.tool_n = (size_t) std::max(0, j.r.tool_prefix);
         S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
         S.dirty = false;
         const float * row = m.logits_n(nl - 1);
@@ -1088,6 +1148,145 @@ private:
         fprintf(stderr, "g9-server: slot %d: chat resume: %s %zu tokens (%zu checkpoint%s) in %.1f ms; %zu kept, %.0f MB\n",
                 s, ok ? "kept" : "could not keep", n, pts.size(), pts.size() == 1 ? "" : "s",
                 std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_->entries(), arch_->bytes_used() / 1048576.0);
+    }
+
+    // ---- chat share (G9_CHAT_SHARE)
+    void open_share(const std::string & mtp_file, int kv_type, int dev, int replicas) {
+        auto off = [](const std::string & why) { fprintf(stderr, "g9-server: chat share off: %s\n", why.c_str()); };
+        Qwen35 & m = *m_;
+        m.use_slot(0);
+        const auto r1 = m.seq_regions(std::min(256, n_ctx_));
+        bool one = !r1.empty() && !m.kv_host() && !m.split() && !m.tsplit() && !m.rsplit();
+        for (auto & r : m.state_regions()) one = one && !r.s;
+        if (!one) return off("host KV or a split (the KV rows are not one card's)");
+        if (replicas > 1) return off("--cards of two or more: run a server a card");
+        if (!ckpt_drop_past()) return off("G9_CKPT_DROP_PAST=0 keeps checkpoints whose rows are gone");
+        SharedArchive::Config c;
+        c.path = chat_share;
+        c.budget = chat_share_mb << 20;
+        c.state_bytes = S_[0].ck->bytes_per_checkpoint();
+        std::string id;
+        auto num = [&](const char * k, size_t v) { id += std::string(k) + "=" + std::to_string(v) + "\n"; };
+        const std::string first = "-00001-of-";
+        for (int i = 1; i <= f_.n_files(); ++i) {   // a split model: each of its files
+            std::string p = f_.path();
+            if (const size_t at = p.rfind(first); i > 1 && at != std::string::npos) { char b[16]; snprintf(b, sizeof b, "-%05d-of-", i); p.replace(at, first.size(), b); }
+            id += "model " + share_file_ident(p) + "\n";
+        }
+        num("missing", (size_t) f_.n_missing());
+        if (const char * p = getenv("G9_PLE"); p && *p) id += "table " + share_file_ident(p) + "\n";
+        if (const char * p = getenv("G9_ADAPTER"); p && *p) id += "adapter " + share_file_ident(p) + "\n";
+        for (auto & a : adapter_specs) id += "lora " + share_file_ident(a.path) + " " + std::to_string(a.scale) + "\n";
+        id += "mtp " + (mtp_d_ > 0 ? share_file_ident(mtp_file) : std::string("off")) + "\n";
+        id += "dflash " + (dflash_path.empty() ? std::string("off") : share_file_ident(dflash_path)) + "\n";
+        num("mtp_d", (size_t) mtp_d_); num("kv", (size_t) kv_type); num("ctx", (size_t) n_ctx_); num("slots", S_.size());
+        num("chunk", (size_t) std::max(0, m.pchunk()));   // the fit may halve it on a fuller card: other chunks, other last bits
+        for (auto & r : r1) num("row", r.bytes);
+        for (auto & r : m.state_regions()) num("state", r.bytes);
+        hipDeviceProp_t dp{};
+        if (hipGetDeviceProperties(&dp, dev) == hipSuccess) id += std::string("card ") + dp.name + " " + dp.gcnArchName + "\n";
+        id += "exe " + share_file_ident("/proc/self/exe") + "\n";   // the kernels are inside it
+        for (const char * k : {"RUBY_VERSION", "RUBY_COMMIT"}) id += std::string(k) + "=" + (getenv(k) ? getenv(k) : "") + "\n";
+        id += share_env_ident();
+        if (getenv("G9_CHAT_SHARE_LOG")) fprintf(stderr, "g9-server: chat share: ident of\n%s", id.c_str());
+        c.ident = hash_sha256_hex(id.data(), id.size());   // the text itself may be longer than the file has room for
+        std::string why;
+        shared_ = SharedArchive::open(c, why);
+        if (!shared_) return off(why + " (ident " + c.ident.substr(0, 16) + ")");
+        const auto t = shared_->stats();
+        fprintf(stderr, "g9-server: chat share: %s, %.0f MB for every server on it (%.0f MB state a checkpoint); %zu kept, %.0f MB; ident %.16s (servers share only when it is the same)\n",
+                chat_share.c_str(), t.budget / 1048576.0, c.state_bytes / 1048576.0, t.entries, t.bytes / 1048576.0, c.ident.c_str());
+    }
+    // the pooled index keys of 64 blocks lie interleaved, so inside such a group bytes below a row can still change (seq_regions)
+    size_t share_floor(size_t n) const { const size_t g = 64 * (size_t) std::max(1, mc_.qwen.idx_pool); return n / g * g; }
+    // the slot's whole conversation is in the share already: chat resume need not keep it a second time
+    bool share_has(const Slot & S) {
+        if (!shared_ || S.cur.empty()) return false;
+        SharedArchive::Ref ref;
+        const size_t n = shared_->find(S.cur, S.cur.size(), ref);
+        if (n) shared_->release(ref);
+        return n == S.cur.size();
+    }
+    // a shared conversation that covers enough more of T than `have` tokens: its rows and state are copied into slot s (S.org names
+    // it) and its length returned. 0: none; `lost`: a copy failed, the slot holds nothing.
+    size_t share_restore(int s, Slot & S, const std::vector<int32_t> & T, size_t have, Qwen35 & m, bool & lost) {
+        struct Hold { SharedArchive & a; SharedArchive::Ref r; bool on = false; ~Hold() { if (on) a.release(r); } } h{*shared_, {}};
+        const size_t n = shared_->find(T, T.size() - 1, h.r);
+        h.on = n > 0;
+        // the copy brings every row back: for a few tokens more than the slot has, reading those is faster
+        if (n < have + 64 + n / 128) return 0;
+        const auto rows = m.seq_regions((int) n);
+        if (rows.empty()) return 0;
+        const auto ta = clk::now();
+        // the slot's own rows go: whatever happens from here on, nothing may be reused of them
+        S.org = {}; S.cur.clear(); S.ck->clear(); S.mtp_n = 0; S.dirty = true;
+        if (!shared_->load(h.r, rows, m.state_regions(), m.stream())) {
+            lost = true;
+            fprintf(stderr, "g9-server: slot %d: chat share: %zu tokens could not be restored: the prompt is read\n", s, n);
+            return 0;
+        }
+        S.org.entry = h.r.entry; S.org.gen = h.r.gen; S.org.n = share_floor(n);
+        fprintf(stderr, "g9-server: slot %d: chat share: %zu tokens restored from shared memory in %.1f ms\n",
+                s, n, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+        return n;
+    }
+    bool share_stop() { std::lock_guard<std::mutex> lk(qm_); return stop_ || !q_.empty(); }
+    // from the loop, before it waits: only with every slot idle, so no reply and no read ever waits for a copy
+    void share_idle() {
+        if (!shared_) return;
+        for (auto & S : S_) if (S.job) return;
+        for (int s = 0; s < (int) S_.size(); ++s) {
+            Slot & S = S_[s];
+            if (!S.share_due) continue;
+            if (share_stop()) return;
+            S.share_due = false;
+            try { share_put(s, S); }
+            catch (const std::exception & e) {
+                fprintf(stderr, "g9-server: slot %d: chat share: not stored: %s\n", s, e.what());
+                S.org = {}; S.cur.clear(); S.mtp_n = 0; S.bl_ok = S.in_model = false; S.pt.clear();   // as fail(): the state may not hold cur
+            }
+        }
+    }
+    // Stored: the end of the system prompt and tools when that has a checkpoint (new chats with the same opening), the last
+    // prompt's end (a client that sends the reply back changed) and the reply's end (one that sends it back as it was).
+    void share_put(int s, Slot & S) {
+        Qwen35 & m = *m_;
+        m.use_slot(s);
+        if (S.dirty || S.cur.size() < (size_t) chat_resume_min || m.n_past() != (int) S.cur.size() ||
+            std::any_of(S.cur.begin(), S.cur.end(), [](int32_t t) { return t < 0; })) return;
+        const auto ta = clk::now();
+        bool live = mtp_d_ <= 0;
+        if (sched_ && S.bl_ok && !S.pt.empty()) {   // the MTP head's rows up to the reply's end, as read() does for a next turn
+            feed_pairs(s, 1);
+            if (S.ph != m.hpend()) G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, m.stream()));
+            S.mtp_n = S.cur.size();
+            live = true;
+        }
+        const size_t lim = mtp_d_ > 0 ? std::min(S.cur.size(), S.mtp_n) : S.cur.size();
+        std::vector<ConvArchive::Point> all, pts;
+        S.ck->each_prefix_of(S.cur, 0, lim, [&](size_t k, const void * p, bool host) { all.push_back({k, p, host}); });
+        std::sort(all.begin(), all.end(), [](const auto & a, const auto & b) { return a.n < b.n; });
+        for (size_t i = 0; i < all.size(); ++i)
+            if (i + 1 == all.size() || all[i].n == S.sys_n || all[i].n == S.tool_n) pts.push_back(all[i]);
+        if (live && lim == S.cur.size() && (pts.empty() || pts.back().n < lim)) {
+            m.prepare_checkpoint();
+            pts.push_back({lim, nullptr, false});
+        }
+        if (pts.empty() || pts.back().n < (size_t) chat_resume_min) return;
+        const size_t n = pts.back().n, from = S.org.n;
+        const auto rows = m.seq_regions((int) n);
+        if (rows.empty()) return;
+        const bool ok = shared_->put(S.cur, rows, pts, m.state_regions(), m.stream(), S.org, [this] { return share_stop(); });
+        const double ms = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
+        if (!ok) {
+            S.share_due = share_stop();   // a request came first: again when idle, unless that request takes this slot
+            fprintf(stderr, "g9-server: slot %d: chat share: %zu tokens not stored after %.1f ms (%s)\n", s, n, ms, S.share_due ? "a request is waiting" : "no room");
+            return;
+        }
+        S.org.n = std::min(S.org.n, n);
+        const auto t = shared_->stats();
+        fprintf(stderr, "g9-server: slot %d: chat share: stored %zu tokens (%zu before, %zu checkpoint%s) in %.1f ms; %zu kept, %.0f MB\n",
+                s, n, from, pts.size(), pts.size() == 1 ? "" : "s", ms, t.entries, t.bytes / 1048576.0);
     }
 
     // the long lookup of slot S's tokens then y (nh of them), in those tokens or in the request's numbered lines without
@@ -2254,6 +2453,7 @@ private:
 
     void loop() {
         for (;;) {
+            share_idle();
             {
                 std::unique_lock<std::mutex> lk(qm_);
                 auto busy = [&] { for (auto & S : S_) if (S.job) return true; return false; };
@@ -2311,6 +2511,7 @@ private:
     std::unique_ptr<Qwen35> m_;
     std::vector<Slot> S_;
     std::unique_ptr<ConvArchive> arch_;   // chat resume (G9_CHAT_RESUME_MB), else none
+    std::unique_ptr<SharedArchive> shared_;   // chat share (G9_CHAT_SHARE), else none
     int mtp_d_, n_ctx_, bmax_;
     uint64_t tick_ = 0;
     // ---- scheduler
@@ -3564,6 +3765,8 @@ static int run(int argc, char ** argv) {
     if (const char * e = getenv("G9_EDIT_CHECKPOINT")) edit_checkpoint = atoi(e) != 0;   // --edit-checkpoint also turns it on
     if (const char * e = getenv("G9_SYS_CHECKPOINT")) sys_checkpoint = atoi(e) != 0;     // --sys-checkpoint also turns it on
     if (const char * e = getenv("G9_CHAT_RESUME_MB")) chat_resume_mb = (size_t) std::max(0, atoi(e));   // --chat-resume MB
+    if (const char * e = getenv("G9_CHAT_SHARE")) chat_share = e;
+    if (const char * e = getenv("G9_CHAT_SHARE_MB")) chat_share_mb = (size_t) std::max(0, atoi(e));
     if (const char * e = getenv("G9_CHAT_RESUME_MIN")) chat_resume_min = std::max(1, atoi(e));
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
     if (argc < 2) {
@@ -3724,6 +3927,7 @@ static int run(int argc, char ** argv) {
             kv_type = 0;
             if (chat_resume_mb > 0) { fprintf(stderr, "g9-server: %s: --chat-resume is not used\n", nm); chat_resume_mb = 0; }
         }
+        if (!chat_share.empty() && (arch != Arch::QWEN35 || cascade)) { fprintf(stderr, "g9-server: chat share off: Qwen models only\n"); chat_share.clear(); }
         if (arch == Arch::QWEN35) kv_type = qwen_kv_type(kv_type);
         if (!adapter_specs.empty()) {
             if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
@@ -3743,7 +3947,7 @@ static int run(int argc, char ** argv) {
             const char * ad = getenv("G9_ADAPTER");
             const bool many = cards_arg.find(',') != std::string::npos;
             std::string not_for = !mmproj.empty() ? "--mmproj" : ad && *ad && strcmp(ad, "off") ? "--adapter" : many ? "--cards of two or more" : !dflash_path.empty() ? "--dflash" :
-                                  edit_checkpoint ? "--edit-checkpoint" : sys_checkpoint ? "--sys-checkpoint" : chat_resume_mb > 0 ? "--chat-resume" : "";
+                                  edit_checkpoint ? "--edit-checkpoint" : sys_checkpoint ? "--sys-checkpoint" : chat_resume_mb > 0 ? "--chat-resume" : !chat_share.empty() ? "G9_CHAT_SHARE" : "";
             for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"}) if (const char * e = getenv(v); not_for.empty() && e && *e && strcmp(e, "0")) not_for = v;
             // The plug-in sees the unmodified GGUF. Only the native engine applies the stack.
             if (not_for.empty() && !adapter_specs.empty()) not_for = "--lora";
