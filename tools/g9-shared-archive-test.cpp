@@ -182,6 +182,19 @@ static void t_extend() {
         CHECK(a->load(r, l.rows(6000), l.live(), nullptr));
         l.verify(6000);
         a->release(r);
+        // both ends on a group, the way back in the middle of one: the grouped region looks append-only and is not
+        const auto G = chat(4, 5120);
+        Slot h; h.read_to(G, 0);
+        SharedArchive::Origin go;
+        CHECK(put(*a, h, go));
+        auto H = G; for (size_t i = 4700; i < H.size(); ++i) H[i] ^= 1;
+        h.read_to(H, 4700);
+        go.n = 4700;
+        CHECK(put(*a, h, go) && a->find(H, 5120, r) == 5120);
+        l.wipe(); l.tok = H; l.bits = 0;
+        CHECK(a->load(r, l.rows(5120), l.live(), nullptr));
+        l.verify(5120);
+        a->release(r);
         // given up half-way: nothing to see, nothing lost
         const auto S = a->stats();
         int asked = 0;

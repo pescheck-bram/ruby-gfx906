@@ -33,6 +33,7 @@ constexpr int MAX_PROC = 16, MAX_ENTRY = 512, MAX_REG = 512, MAX_SEG = 64, MAX_P
 constexpr int KEEP_PT = 4;             // points an extension takes over from the entry it extends, up to this many in all
 constexpr size_t HASH_N = 64;
 constexpr size_t FLIGHT = 128 * MB;    // copies under way before `stop` is asked again (about 10 ms)
+constexpr size_t WHOLE_GROUPS = 4096;  // tokens: at multiples of it every grouped region ends on a group (Qwen4: 256)
 constexpr uint32_t NONE = UINT32_MAX;
 enum : uint32_t { FREE = 0, WRITING = 1, READY = 2 };
 
@@ -278,15 +279,16 @@ public:
             // A region is append-only when n tokens are exactly n times the same bytes. Qwen4's pooled keys come in groups of 64
             // blocks that fill up inside (q4_ipo), so their last group changes later; their size is rounded up to whole groups, and
             // with power-of-two sizes it is the same multiple of two different n only when both end on a group: complete ones.
+            // That says nothing about an origin.n between them (a way back into the entry): then rows are shared to whole groups only.
             for (size_t i = 0; i < rows.size(); ++i) {
                 k[i] = rows[i].bytes % n == 0 ? rows[i].bytes / n : 0;
                 if (b && b->k[i] && b->k[i] != k[i]) b = nullptr;
             }
             if (b) for (size_t i = 0; i < rows.size(); ++i) k[i] = b->k[i];
             uint32_t shared = 0;
-            if (b) while (shared < b->nseg && b->seg[shared].n0 < origin.n) ++shared;
-            if (shared >= MAX_SEG) { b = nullptr; shared = 0; }   // many small pieces: written anew as one
-            if (b) from = origin.n;
+            if (b) from = origin.n == b->n ? origin.n : origin.n / WHOLE_GROUPS * WHOLE_GROUPS;
+            if (b) while (shared < b->nseg && b->seg[shared].n0 < from) ++shared;
+            if (shared >= MAX_SEG) { b = nullptr; shared = 0; from = 0; }   // many small pieces: written anew as one
             size_t per_tok = sizeof(int32_t), wbytes = 0;
             for (size_t i = 0; i < rows.size(); ++i) { wb[i] = k[i] ? 0 : rows[i].bytes; per_tok += k[i]; wbytes += wb[i]; }
 
@@ -295,16 +297,16 @@ public:
             std::vector<Pt> pl;
             for (auto & p : pts) {
                 Blob have;
-                if (b && p.n <= from) for (uint32_t j = 0; j < b->npt; ++j) if (b->pt[j].n == p.n) have = b->pt[j].b;
+                if (b && p.n <= origin.n) for (uint32_t j = 0; j < b->npt; ++j) if (b->pt[j].n == p.n) have = b->pt[j].b;
                 if (have.head == NONE) states.push_back({p, {}});
                 pl.push_back({p.n, have});
             }
-            if (b && from == n && states.empty()) {   // all of it is there
+            if (b && origin.n == n && states.empty()) {   // all of it is there
                 entry(origin.entry).used = ++head().tick;
                 return true;
             }
             if (b) for (uint32_t j = 0; j < b->npt && pl.size() < KEEP_PT; ++j)
-                if (b->pt[j].n <= from && std::none_of(pl.begin(), pl.end(), [&](const Pt & x) { return x.n == b->pt[j].n; })) pl.push_back({b->pt[j].n, b->pt[j].b});
+                if (b->pt[j].n <= origin.n && std::none_of(pl.begin(), pl.end(), [&](const Pt & x) { return x.n == b->pt[j].n; })) pl.push_back({b->pt[j].n, b->pt[j].b});
 
             const size_t c_rows = chunks_for((n - from) * per_tok), c_whole = chunks_for(wbytes), c_st = chunks_for(per_);
             const size_t need = c_rows + c_whole + states.size() * c_st;
@@ -317,7 +319,7 @@ public:
                 return got;
             };
             if (b) segs_.assign(b->seg, b->seg + shared); else segs_.clear();
-            for (auto & x : segs_) x.use = std::min<uint64_t>(x.use, origin.n);
+            for (auto & x : segs_) x.use = std::min<uint64_t>(x.use, from);
             // never fits beside what is held: then nothing is thrown out for it
             size_t busy = mine();
             for (int i = 0; i < MAX_ENTRY; ++i) if (entry(i).state == WRITING || (entry(i).state == READY && pinned(entry(i)))) busy += mark(entry(i), used);
