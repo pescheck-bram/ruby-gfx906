@@ -30,7 +30,7 @@ namespace {
 constexpr uint64_t MAGIC = 0x3143524148533947ull, VERSION = 1;
 constexpr size_t MB = (size_t) 1 << 20, CHUNK = 4 * MB, PIECE = 64 * MB;   // PIECE: registered with the GPU in one call
 constexpr int MAX_PROC = 16, MAX_ENTRY = 512, MAX_REG = 512, MAX_SEG = 64, MAX_PT = 8;
-constexpr int KEEP_PT = 4;             // points an extension takes over from the entry it extends, up to this many in all
+constexpr int KEEP_PT = MAX_PT;        // points an extension takes over from the entry it extends, up to this many in all
 constexpr size_t HASH_N = 64;
 constexpr size_t FLIGHT = 128 * MB;    // copies under way before `stop` is asked again (about 10 ms)
 constexpr size_t WHOLE_GROUPS = 4096;  // tokens: at multiples of it every grouped region ends on a group (Qwen4: 256)

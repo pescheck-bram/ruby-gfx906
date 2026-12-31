@@ -876,6 +876,7 @@ private:
         out.n_prompt = N;
         gone_check(s);   // before anything of the slot changes
         S.kept = 0;
+        const bool unshared = S.share_due;   // its last conversation is not stored yet: this request came first
         S.share_due = false;
         S.max_new = j.gen0 + std::min(j.r.max_tokens - j.gen0, room_left(n_ctx_, N));
         if (j.gen0) out.n_prompt = j.n_prompt0;
@@ -909,7 +910,7 @@ private:
             fprintf(stderr, "g9-server: slot %d: reuse: prompt %d, slot holds %zu (last prompt %zu), same for %zu\n", s, N, S.cur.size(), S.prompt_n, L);
             dump("slot", S.cur); dump("new ", T);
         }
-        if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || (arch_ && !S.scope))) {
+        if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || ((arch_ || shared_) && !S.scope))) {
             feed_pairs(s, 1, &m);   // the MTP head catches up with the reply; the h of the last token fed waits in hpend
             G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, st));
             S.mtp_n = S.cur.size();
@@ -925,6 +926,8 @@ private:
         // on this slot still archives this one, as before.
         static const bool arch_tail = !getenv("G9_ARCH_TAIL") || atoi(getenv("G9_ARCH_TAIL")) != 0;
         const bool tail_only = arch_tail && S.scope == j.r.scope && S.prompt_n > 0 && L + 1 >= S.prompt_n && L < S.cur.size();
+        // a busy card is when chats move: the one this request pushes out is stored now, in place of chat resume's own copy
+        if (unshared && own_m && !S.scope && L < S.cur.size() && !tail_only) share_put(s, S, [] { return false; });
         if (arch_ && !S.scope && L < S.cur.size() && !tail_only && !share_has(S)) archive(s, S, L, m);
         g9cache::assign(S, j.r.scope);   // another session's: all of it goes. A request that left before this changed nothing
         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
@@ -1238,7 +1241,7 @@ private:
             if (!S.share_due) continue;
             if (share_stop()) return;
             S.share_due = false;
-            try { share_put(s, S); }
+            try { share_put(s, S, [this] { return share_stop(); }); }
             catch (const std::exception & e) {
                 fprintf(stderr, "g9-server: slot %d: chat share: not stored: %s\n", s, e.what());
                 S.org = {}; S.cur.clear(); S.mtp_n = 0; S.bl_ok = S.in_model = false; S.pt.clear();   // as fail(): the state may not hold cur
@@ -1247,19 +1250,18 @@ private:
     }
     // Stored: the end of the system prompt and tools when that has a checkpoint (new chats with the same opening), the last
     // prompt's end (a client that sends the reply back changed) and the reply's end (one that sends it back as it was).
-    void share_put(int s, Slot & S) {
+    void share_put(int s, Slot & S, const std::function<bool()> & stop) {
         Qwen35 & m = *m_;
         m.use_slot(s);
         if (S.dirty || S.cur.size() < (size_t) chat_resume_min || m.n_past() != (int) S.cur.size() ||
             std::any_of(S.cur.begin(), S.cur.end(), [](int32_t t) { return t < 0; })) return;
         const auto ta = clk::now();
-        bool live = mtp_d_ <= 0;
         if (sched_ && S.bl_ok && !S.pt.empty()) {   // the MTP head's rows up to the reply's end, as read() does for a next turn
             feed_pairs(s, 1);
             if (S.ph != m.hpend()) G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, m.stream()));
             S.mtp_n = S.cur.size();
-            live = true;
         }
+        const bool live = mtp_d_ <= 0 || S.mtp_n == S.cur.size();   // as archive()
         const size_t lim = mtp_d_ > 0 ? std::min(S.cur.size(), S.mtp_n) : S.cur.size();
         std::vector<ConvArchive::Point> all, pts;
         S.ck->each_prefix_of(S.cur, 0, lim, [&](size_t k, const void * p, bool host) { all.push_back({k, p, host}); });
@@ -1274,7 +1276,7 @@ private:
         const size_t n = pts.back().n, from = S.org.n;
         const auto rows = m.seq_regions((int) n);
         if (rows.empty()) return;
-        const bool ok = shared_->put(S.cur, rows, pts, m.state_regions(), m.stream(), S.org, [this] { return share_stop(); });
+        const bool ok = shared_->put(S.cur, rows, pts, m.state_regions(), m.stream(), S.org, stop);
         const double ms = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
         if (!ok) {
             S.share_due = share_stop();   // a request came first: again when idle, unless that request takes this slot
