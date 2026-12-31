@@ -175,6 +175,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_HC_MIX4` | 1 | With `G9_HC_PQ`, 4 hc streams: k_hc_mix_pq4, every stream's loads issued before the sums. Same bits. `0`: k_hc_mix_pq. | A/B. | default |
 | `G9_GDN_SCAN9` | 1 | With `G9_GDN_SCAN2`: k_gdn_pf_scan_c9, every full 8-token chunk as one generated asm block (`src/models/qwen3.8-27b/scan9_asm.py`; two LDS buffers, one barrier a chunk, no bank conflicts), the same instructions per step. Same bits. `0`: k_gdn_pf_scan_c2. | A/B. | default |
 | `G9_MMQ_SG` | 1 | Q8_0 v4 prompt GEMMs with N >= 2048 and no split-K (with `G9_PF_MMQ` and `G9_PF_ASM`): k_mmq_sg, lane = row and the activations in SGPRs, no LDS (`src/kernels/mmq_sg_asm.py`). k_mmq_pf's arithmetic per output, same bits; less energy per output, so faster at a power cap. `0`: k_mmq_pf. | A/B. | default |
+| `G9_MMQ_SGS` | 0 | The Q8_0 v4 prompt GEMMs `G9_MMQ_SG` leaves on k_mmq_pf (N < 2048 or split-K: Qwen4's hc down projection 260 x 8192 and the shared expert's gate + up) on k_mmq_sg too: `1` with 16 tokens a wave, `2` with 32. A last row group of at most 8 rows runs in k_mmq_sgt (a wave 64 tokens), so 260 rows are not computed as 384. The same splits and sums per output, same bits. Not measured on a card yet. | A/B. | experimental |
 
 ## Inkling 2 Mini
 

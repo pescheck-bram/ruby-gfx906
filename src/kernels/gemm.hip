@@ -1743,8 +1743,17 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         // k_mmq_sg: same bits as k_mmq_pf, less energy per output (faster at the power cap); N >= 2048 and no split-K, where
         // its 32-token x 256-row blocks fill the card
         static const bool sgon = !(getenv("G9_MMQ_SG") && !strcmp(getenv("G9_MMQ_SG"), "0"));
+        // G9_MMQ_SGS (mmq_sg.inc): the small and split-K shapes on k_mmq_sg too, 16 (1) or 32 (2) tokens a wave
+        static const int sgs = getenv("G9_MMQ_SGS") ? atoi(getenv("G9_MMQ_SGS")) : 0;
+        const int Nw = N % 64 <= 8 ? (int) (N / 64 * 64) : (int) N;   // a short last group's rows: k_mmq_sgt
         if (pf && pfasm && sgon && K % 128 == 0 && N >= 2048 && ks == 1)
-            k_mmq_sg<<<dim3((unsigned) ((nt + 31) / 32), (unsigned) ((N + 255) / 256)), 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, part, q8);
+            k_mmq_sg<32><<<dim3((unsigned) ((nt + 31) / 32), (unsigned) ((N + 255) / 256)), 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, part, q8, (int) N);
+        else if (pf && pfasm && sgon && (sgs == 1 || sgs == 2) && K % 128 == 0 && Nw >= 256) {
+            const dim3 gs((unsigned) ((nt + (sgs == 1 ? 15 : 31)) / (sgs == 1 ? 16 : 32)), (unsigned) ((Nw + 255) / 256), (unsigned) ks);
+            if (sgs == 1) k_mmq_sg<16><<<gs, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, part, q8, Nw);
+            else k_mmq_sg<32><<<gs, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, part, q8, Nw);
+            if (Nw < N) k_mmq_sgt<<<dim3((unsigned) ((nt + 63) / 64), (unsigned) ks), 64, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, part, q8, Nw);
+        }
         else if (pf && pfasm && K % 128 == 0) k_mmq_pf<true><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
         else if (pf) k_mmq_pf<false><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
         else k_mmq<1, true, true><<<grk, 256, 0, st_>>>(nullptr, nullptr, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);

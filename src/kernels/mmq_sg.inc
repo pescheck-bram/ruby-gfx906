@@ -9,16 +9,23 @@
 // (+27 %) stay on k_mmq_pf (launch: N >= 2048, no split-K).
 // Block order: groups of 8 row blocks, the token tiles inside a group (a group's weights and the tiles' activations
 // stay in L2): -12 % kernel time against plain token-fastest order. Block order only: same bits.
+// G9_MMQ_SGS (default 0; 1: 16 tokens a wave, 2: 32): the shapes left on k_mmq_pf (N < 2048 or split-K: the hc down
+// projection 260 x 8192 and the shared expert's gate + up 1024 x 2048) here too. k_mmq_pf computes whole 128-row tiles
+// (384 rows for 260) on 30.7 KB of LDS. TB 16 doubles the blocks (512 for either shape at 2048 tokens: no short last
+// round on 180 slots). Nw: the rows this launch computes (whole 64-row groups); the last group's N - Nw <= 8 rows run in
+// k_mmq_sgt, a wave 64 tokens. The same k range per split and the same sums per output as k_mmq_pf: bit-identical.
 #include "mmq_sg_asm.inc"
+template <int TB>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(3, 3), amdgpu_num_vgpr(84)))
 k_mmq_sg(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut so, int N, int K, int T, int kc,
-         float * __restrict__ part, Q8Src q8) {
-    constexpr int TB = 32, GM = 8;
+         float * __restrict__ part, Q8Src q8, int Nw) {
+    constexpr int GM = 8;
+    static_assert(TB == 32 || TB == 16, "mmq_sg_asm.py's two token widths");
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), lane = threadIdx.x % 64;
     const int L = blockIdx.x + blockIdx.y * gridDim.x, per = GM * gridDim.x, g = L / per, rem = L % per;
     const int gm = min(GM, (int) gridDim.y - g * GM), rb = g * GM + rem % gm, tt = rem / gm;
     const int n0 = (rb * 4 + wave) * 64, t0 = tt * TB, nt = min(TB, T - t0);
-    if (n0 >= N) return;   // the whole wave (no barriers)
+    if (n0 >= Nw) return;   // the whole wave (no barriers)
     // the wave's matrix, from n0 (uniform). The launch requires every matrix start c0 % 128 == 0, so a 64-row group is
     // in one matrix; a clamped row (n0 + lane >= N) reads its lane of the last group and is not stored (k_mmq_pf)
     const uint8_t * wb = q8.base[0];
@@ -44,11 +51,12 @@ k_mmq_sg(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut
     uint32_t koq = (uint32_t) kb, kod = (uint32_t) kb / 8, oqm = (uint32_t) (nt - 1) * kq + koq, odm = (uint32_t) (nt - 1) * kd + kod;
     uint32_t oq, od;
     // the L2 prefetch's per-lane token offset (lane % 32: the tile's tokens, clamped) and its last k
-    const uint32_t ptb = (uint32_t) min(lane % 32, nt - 1) * kq, ptm = ptb + (uint32_t) (ke - 64);
+    const uint32_t ptb = (uint32_t) min(lane % TB, nt - 1) * kq, ptm = ptb + (uint32_t) (ke - 64);
     float acc[TB] = {};
-    G9_MMQ_SG_ASM(acc);
+    if constexpr (TB == 32) G9_MMQ_SG_ASM(acc);
+    else G9_MMQ_SG16_ASM(acc);
     const int n = n0 + lane;
-    if (n >= N) return;
+    if (n >= Nw) return;
     if (part) {
         float * pz = part + (size_t) blockIdx.z * T * N + n;
 #pragma unroll
@@ -63,4 +71,64 @@ k_mmq_sg(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut
     float * y = yb + (n - d0);
 #pragma unroll
     for (int t = 0; t < TB; ++t) if (t < nt) y[(int64_t) (t0 + t) * (d1 - d0)] = acc[t];
+}
+
+// G9_MMQ_SGS: rows [Nw, N) of k_mmq_sg's launch, at most 8 (the first rows of the last 64-row group, in the last
+// matrix). Lane = token, a wave 64 tokens; grid (token waves, splits). Per output k_mmq_pf's arithmetic: each 32-k
+// block's exact int32 dot, then acc = fma(x scale * w scale, (float) dot, acc), blocks in k order within the split.
+__global__ void __launch_bounds__(64)
+k_mmq_sgt(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut so, int N, int K, int T, int kc,
+          float * __restrict__ part, Q8Src q8, int Nw) {
+    constexpr int RM = 8;
+    const int lane = threadIdx.x, t = blockIdx.x * 64 + lane, tc = min(t, T - 1), R = N - Nw;
+    const uint8_t * wb = q8.base[0];
+    size_t rgb = q8.rg_bytes[0];
+    int64_t c0 = 0;
+#pragma unroll
+    for (int m = 1; m < 4; ++m)
+        if (m < q8.n && Nw >= q8.c0[m]) { wb = q8.base[m]; rgb = q8.rg_bytes[m]; c0 = q8.c0[m]; }
+    const uint8_t * rgp = wb + (size_t) ((Nw - c0) / 64) * rgb;   // the tail rows' group: row r is its lane r
+    const int kb = blockIdx.y * kc, ke = min(K, kb + kc);
+    const uint32_t * xt = (const uint32_t *) (xq + (size_t) tc * K);
+    const float * xs = xd + (size_t) tc * (K / 32);
+    float acc[RM] = {};
+    for (int k = kb; k < ke; k += 64) {
+        uint32_t x[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) x[i] = xt[k / 4 + i];
+        const float d0 = xs[k / 32], d1 = xs[k / 32 + 1];
+        const uint8_t * sb = rgp + (size_t) (k / 64) * 4352;
+#pragma unroll
+        for (int r = 0; r < RM; ++r) {
+            if (r >= R) continue;
+            uint32_t w[17];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) w[j] = ((const uint32_t *) (sb + (j / 4) * 1024 + 16 * r))[j % 4];
+            w[16] = *(const uint32_t *) (sb + 4096 + 4 * r);
+            __half_raw h0, h1;
+            h0.x = (uint16_t) (w[0] & 0xffffu); h1.x = (uint16_t) (w[8] >> 16);
+            const float s0 = __half2float(__half(h0)), s1 = __half2float(__half(h1));
+            int a = 0, b = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                a = __builtin_amdgcn_sdot4((int) ((w[i] >> 16) | (w[i + 1] << 16)), (int) x[i], a, false);
+                b = __builtin_amdgcn_sdot4((int) w[9 + i], (int) x[8 + i], b, false);
+            }
+            acc[r] = fmaf(d0 * s0, (float) a, acc[r]);
+            acc[r] = fmaf(d1 * s1, (float) b, acc[r]);
+        }
+    }
+    if (t >= T) return;
+#pragma unroll
+    for (int r = 0; r < RM; ++r) {
+        if (r >= R) continue;
+        const int n = Nw + r;
+        if (part) { part[(size_t) blockIdx.y * T * N + (int64_t) t * N + n] = acc[r]; continue; }
+        float * yb = so.y[0];
+        int64_t e0 = 0, e1 = so.c0[1];
+#pragma unroll
+        for (int m = 1; m < 4; ++m)
+            if (m < so.n && n >= so.c0[m]) { yb = so.y[m]; e0 = so.c0[m]; e1 = so.c0[m + 1]; }
+        yb[(n - e0) + (int64_t) t * (e1 - e0)] = acc[r];
+    }
 }
