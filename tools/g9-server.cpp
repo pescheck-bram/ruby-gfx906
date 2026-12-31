@@ -379,6 +379,9 @@ static size_t ckpt_host_bytes() {
 // --edit-checkpoint's prefill always did). The KV rows past that prefix are rewritten, so those checkpoints can never be
 // restored correctly again: a chat that lost its slot left them holding the host budget until they were the oldest, pushing
 // out checkpoints that could still be used, and one with the same token ids came back with stale bytes. 0: kept (2.1.2).
+// G9_CKPT_AHEAD=1 (default 0): after a reply the slot's least recently used VRAM checkpoint moves to host RAM when no VRAM
+// slot is free, so the next request's checkpoint does not wait for that copy (~11 ms) before its first token.
+static bool ckpt_ahead() { static const bool on = getenv("G9_CKPT_AHEAD") && atoi(getenv("G9_CKPT_AHEAD")) != 0; return on; }
 static bool ckpt_drop_past() { static const bool on = !getenv("G9_CKPT_DROP_PAST") || atoi(getenv("G9_CKPT_DROP_PAST")) != 0; return on; }
 // G9_INK_GONE (default 1): Inkling (one slot and --slots) checks between prompt chunks whether the client has left; then it
 // stops reading, keeps what it read (text prompts: the state and a checkpoint there, so a retry goes on from it) and ends the
@@ -819,6 +822,7 @@ private:
         S.job.reset();
         S.smp.reset();
         S.used = ++tick_;
+        if (ckpt_ahead()) S.ck->make_room(m_->stream());   // after the reply went out; a request that ended early changes nothing here
     }
 
     // t if the grammar allows it, else the sampler's pick among the allowed tokens

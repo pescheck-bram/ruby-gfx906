@@ -78,6 +78,11 @@ public:
     // restored correctly again (audit 12-16, G9_CKPT_DROP_PAST in the server)
     void drop_after(size_t n) { discard_from(n + 1); }
     size_t count() const { return items_.size(); }
+    // G9_CKPT_AHEAD (the server, after a reply): with every VRAM slot taken, the least recently used VRAM checkpoint goes to
+    // host RAM now, so the next save finds a free slot and the copy (~11 ms) does not sit between a prompt and its first
+    // token. The copy is only queued on s: every call that reads or reuses a checkpoint's bytes waits for it first (settle).
+    // No host room: nothing changes, and the next save decides as before.
+    void make_room(hipStream_t s);
     // the length restore_longest(tokens, s) would restore, without restoring (0: none)
     size_t longest(const std::vector<int32_t> & tokens) const;
     // the bytes of a checkpoint of another store with the same regions (its each_prefix_of's) into this store's regions
@@ -95,6 +100,8 @@ private:
     std::vector<void *> free_host_;          // G9_CKPT_KEEP_PINNED: pinned buffers of dropped checkpoints, kept for reuse
     unsigned said_ = 0;
     bool hold_ = false;   // reserve(): save() without the copy
+    void settle() const;                     // make_room's copy is complete after this
+    mutable hipStream_t pend_ = nullptr;     // the stream make_room's copy is queued on (null: none)
     void * take_host(const Item * older_than = nullptr);
     void copy_out(void * dst, hipMemcpyKind k, hipStream_t s);
     void copy_in(const void * src, hipMemcpyKind k, hipStream_t s);

@@ -16,6 +16,7 @@ CheckpointStore::CheckpointStore(std::vector<StateRegion> regions, int n_vram, s
 }
 
 CheckpointStore::~CheckpointStore() {
+    if (pend_) { (void) hipStreamSynchronize(pend_); pend_ = nullptr; }
     clear();
     for (void * p : free_vram_) (void) hipFree(p);
     for (void * p : free_host_) { (void) hipHostFree(p); host_used_ -= per_; }
@@ -51,7 +52,32 @@ void CheckpointStore::say(int what, const char * text) {
             per_ / 1048576.0, host_used_ / 1048576.0, host_budget_ / 1048576.0);
 }
 
+void CheckpointStore::settle() const {
+    if (!pend_) return;
+    const hipStream_t s = pend_;
+    pend_ = nullptr;
+    G9_CK(hipStreamSynchronize(s));
+}
+
+void CheckpointStore::make_room(hipStream_t s) {
+    settle();
+    if (n_vram_ <= 0 || !free_vram_.empty()) return;
+    for (auto it = items_.end(); it != items_.begin();) {
+        if (!(--it)->vram) continue;
+        if (it == items_.begin()) return;   // the newest is the one the next turn restores: it stays on the card
+        void * host = take_host(&*it);   // may drop an older host checkpoint, never this one
+        if (!host) return;
+        G9_CK(hipMemcpyAsync(host, it->vram, per_, hipMemcpyDeviceToHost, s));
+        pend_ = s;
+        it->host = host;
+        free_vram_.push_back(it->vram);
+        it->vram = nullptr;
+        return;
+    }
+}
+
 void CheckpointStore::discard_from(size_t first_length) {
+    settle();
     items_.remove_if([&](const Item & it) {
         if (it.prefix.size() < first_length) return false;
         if (it.vram) free_vram_.push_back(it.vram);
@@ -116,6 +142,7 @@ void * CheckpointStore::take_host(const Item * older_than) {
 }
 
 void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident, bool before_tail) {
+    settle();
     // Refresh only if the state belongs to the same tokens and image spans.
     for (auto it = items_.begin(); it != items_.end(); ++it)
         if (it->prefix == prefix && it->ident == ident) {
@@ -180,6 +207,7 @@ size_t CheckpointStore::restore_longest(const std::vector<int32_t> & tokens, hip
 
 size_t CheckpointStore::restore_longest(const std::vector<int32_t> & tokens, hipStream_t s,
                                         const std::function<bool(const std::vector<int32_t> &, const std::string &)> & accept) {
+    settle();
     auto best = items_.end();
     for (auto it = items_.begin(); it != items_.end(); ++it) {
         const auto & p = it->prefix;
@@ -210,6 +238,7 @@ size_t CheckpointStore::longest(const std::vector<int32_t> & tokens) const {
 
 void CheckpointStore::each_prefix_of(const std::vector<int32_t> & tokens, size_t min_len, size_t max_len,
                                      const std::function<void(size_t, const void *, bool)> & f) const {
+    settle();
     for (const auto & it : items_) {
         const auto & p = it.prefix;
         if (!it.ident.empty() || p.size() <= min_len || p.size() > max_len || p.size() > tokens.size()) continue;
