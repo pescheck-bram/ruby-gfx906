@@ -983,7 +983,7 @@ private:
         }
         out.n_reused = j.gen0 ? j.n_reused0 : (int) L;
         if (S.scope || ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
-        if (S.org.n > L) S.org.n = share_floor(L);   // every row from L on is written again: by this read, then by the reply
+        S.org.n = std::min(S.org.n, L);   // every row from L on is written again: by this read, then by the reply
         S.dirty = true;   // until the prompt is read
         auto & ls = live_[s];
         ls.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -1197,8 +1197,6 @@ private:
         fprintf(stderr, "g9-server: chat share: %s, %.0f MB for every server on it (%.0f MB state a checkpoint); %zu kept, %.0f MB; ident %.16s (servers share only when it is the same)\n",
                 chat_share.c_str(), t.budget / 1048576.0, c.state_bytes / 1048576.0, t.entries, t.bytes / 1048576.0, c.ident.c_str());
     }
-    // the pooled index keys of 64 blocks lie interleaved, so inside such a group bytes below a row can still change (seq_regions)
-    size_t share_floor(size_t n) const { const size_t g = 64 * (size_t) std::max(1, mc_.qwen.idx_pool); return n / g * g; }
     // the slot's whole conversation is in the share already: chat resume need not keep it a second time
     bool share_has(const Slot & S) {
         if (!shared_ || S.cur.empty()) return false;
@@ -1225,7 +1223,7 @@ private:
             fprintf(stderr, "g9-server: slot %d: chat share: %zu tokens could not be restored: the prompt is read\n", s, n);
             return 0;
         }
-        S.org.entry = h.r.entry; S.org.gen = h.r.gen; S.org.n = share_floor(n);
+        S.org.entry = h.r.entry; S.org.gen = h.r.gen; S.org.n = n;
         fprintf(stderr, "g9-server: slot %d: chat share: %zu tokens restored from shared memory in %.1f ms\n",
                 s, n, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
         return n;
