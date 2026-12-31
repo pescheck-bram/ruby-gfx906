@@ -55,7 +55,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
 set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp src/models/nemochonk/nemochonk_config.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/shared_archive.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip src/models/nemotron-cascade3/cascade.hip src/models/nemochonk/nemochonk.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
@@ -217,6 +217,13 @@ endif()
 add_executable(g9-ckpt-image-test EXCLUDE_FROM_ALL tools/g9-ckpt-image-test.cpp)
 target_link_libraries(g9-ckpt-image-test PRIVATE g9core)
 set_target_properties(g9-ckpt-image-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# CPU only: the store that several servers share, its own HIP stand-ins, several processes (kill -9 included)
+find_package(Threads REQUIRED)
+add_executable(g9-shared-archive-test EXCLUDE_FROM_ALL tools/g9-shared-archive-test.cpp src/core/shared_archive.cpp)
+target_include_directories(g9-shared-archive-test PRIVATE src/core $<TARGET_PROPERTY:hip::host,INTERFACE_INCLUDE_DIRECTORIES>)
+target_compile_definitions(g9-shared-archive-test PRIVATE __HIP_PLATFORM_AMD__=1)
+target_link_libraries(g9-shared-archive-test PRIVATE Threads::Threads)
+set_target_properties(g9-shared-archive-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # CPU only (no GPU, no weights): Text::inkling_parse tool calls + the Inkling template's tool rendering
 add_executable(g9-inktools-test EXCLUDE_FROM_ALL tools/g9-inktools-test.cpp src/text/text.cpp)
 target_link_libraries(g9-inktools-test PRIVATE llama-common)
