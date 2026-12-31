@@ -2929,9 +2929,11 @@ __global__ void __launch_bounds__(256) k_moe_out_s7(const float * __restrict__ d
 // order) on 64 x 64 tiles: 4 x 4 logits a thread, operands read from LDS as float4, two LDS buffers (one barrier a
 // tile), the next tile's W and x rows loaded as float4 into registers while this one computes. E % 32 == 0, rows 16-byte
 // aligned. 1890 tokens x 256 experts x 2048: 580 -> 466 us (333 tokens: 223 -> 197 us; 64: 170 -> 169 us).
+// <32, 32> (G9_ROUTER_S32): the same sums on 32 x 32 tiles, 64 threads a block, for chunks whose 64 x 64 grid leaves CUs idle.
+template <int BN, int BT>
 __global__ void __launch_bounds__(256) k_router_gemm_s7(const float * __restrict__ W, const float * __restrict__ x, int E, int N, int nt,
         float * __restrict__ out) {
-    constexpr int BN = 64, BT = 64, NTH = 256, TX = BN / 4, LW = BN * 32 / NTH / 4, LX = BT * 32 / NTH / 4, PN = BN + 4, PT = BT + 4;
+    constexpr int NTH = BN * BT / 16, TX = BN / 4, LW = BN * 32 / NTH / 4, LX = BT * 32 / NTH / 4, PN = BN + 4, PT = BT + 4;
     __shared__ __attribute__((aligned(16))) float ws[2][32][PN], xs[2][32][PT];
     const int n0 = blockIdx.x * BN, t0 = blockIdx.y * BT, tid = threadIdx.x, tx = tid % TX, ty = tid / TX;
     float acc[4][4] = {};
@@ -4369,7 +4371,16 @@ void Qwen35::layer_moe(int il, int nt) {
         const dim3 g64((NE + 63) / 64, (nt + 63) / 64), g32((NE + 31) / 32, (nt + 31) / 32);
         float * lg = mlog_.as<float>();
         if (moe_glue() && NE % 4 == 0 && !(((uintptr_t) Wr32 | (uintptr_t) x | (uintptr_t) lg) & 15))
-            k_router_gemm_s7<<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
+        {
+            // G9_ROUTER_S32 (default 0: off): 1: 32 x 32 tiles while the 64 x 64 grid has fewer blocks than the card has CUs;
+            // n > 1: for chunks of up to n tokens. The same logits bit for bit.
+            static const int s32 = getenv("G9_ROUTER_S32") ? atoi(getenv("G9_ROUTER_S32")) : 0;
+            static int cus = 0;
+            if (s32 == 1 && !cus) { int dev = 0; cus = 60; (void) hipGetDevice(&dev); (void) hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, dev); }
+            if (s32 > 1 ? nt <= s32 : s32 == 1 && (int) (g64.x * g64.y) < cus)
+                k_router_gemm_s7<32, 32><<<g32, 64, 0, st_>>>(Wr32, x, E, NE, nt, lg);
+            else k_router_gemm_s7<64, 64><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
+        }
         else if (rt == 64) { if (rpf) k_router_gemm<64, 64, true><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); else k_router_gemm<64, 64, false><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); }
         else if (rpf) k_router_gemm<32, 32, true><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
         else k_router_gemm<32, 32, false><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
