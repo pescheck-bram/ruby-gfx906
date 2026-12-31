@@ -15547,7 +15547,7 @@ bool r22_seg(const DevMat & Wd, const void * y, int64_t ys, float * out, int64_t
     const size_t ld = std::max<size_t>(lds, (size_t) nt * 8 * 64 * 4);
 #define R22_P(N, PP) k_mv_r22_seg<N, PP><<<(unsigned) L.n_rg, 64 * (8 / PP), ld, s>>>(Wd.d, y, (unsigned) (ys * Q8_BYTES), out, os, (unsigned) L.nsb_full, rot)
 #define R22_N(N) case N: if (P == 1) R22_P(N, 1); else if (P == 4) R22_P(N, 4); else R22_P(N, 2); return true
-    switch (nt) { R22_N(1); R22_N(2); R22_N(3); R22_N(4); R22_N(5); R22_N(6); default: return false; }
+    switch (nt) { R22_N(1); R22_N(2); R22_N(3); R22_N(4); R22_N(5); R22_N(6); R22_N(7); R22_N(8); default: return false; }
 #undef R22_N
 #undef R22_P
 }
@@ -15555,10 +15555,15 @@ bool r22_seg(const DevMat & Wd, const void * y, int64_t ys, float * out, int64_t
 bool r22_proj(const DevMat & W, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s) {
     static const char * const v = getenv("G9_R22_SEG");
     static const bool on = v && !strcmp(v, "1");
+    // G9_R22_NT8=1: 7 and 8 columns too (the body takes 8); G9_R22_NT8_P = 1, 2 or 4: their segments a wave, for A/B
+    static const char * const w = getenv("G9_R22_NT8");
+    static const int nmax = w && !strcmp(w, "1") ? 8 : 6;
+    static const int p78 = getenv("G9_R22_NT8_P") ? atoi(getenv("G9_R22_NT8_P")) : 0;
     const V4Layout & L = W.L;
-    if (!on || L.cut != 1 || L.n_mat != 1 || nt < 1 || nt > 6 || (nt > 1 && (os < L.N || ys < L.K / 32))) return false;
+    if (!on || L.cut != 1 || L.n_mat != 1 || nt < 1 || nt > nmax || (nt > 1 && (os < L.N || ys < L.K / 32))) return false;
     if (!((L.K == 2048 && (L.N == 12288 || L.N == 8192)) || (L.K == 4096 && L.N == 2048))) return false;
-    const int P = L.K == 2048 && nt >= (L.N == 8192 ? 4 : 5) ? 2 : 1;   // measured, seg.txt
+    int P = L.K == 2048 && nt >= (L.N == 8192 ? 4 : 5) ? 2 : 1;   // measured, seg.txt
+    if (nt > 6 && (p78 == 1 || p78 == 2 || p78 == 4)) P = p78;
     return r22_seg(W, y, ys, out, os, nt, P, 1, nt == 1 && L.K == 2048 ? 65536 : 0, s);   // one column: one group a CU
 }
 

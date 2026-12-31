@@ -107,9 +107,11 @@ static bool r19_is_head(const V4Layout & L) {
 
 bool r19_head(const DevMat & W, const void * y, float * out, int64_t os, int nt, size_t sm, hipStream_t s) {
     if (!r19_is_head(W.L)) return false;
+    static const char * const v7 = getenv("G9_R19_HEAD7");   // 1: 7 columns too (reached with G9_MV_NC7=1)
+    if (nt == 7 && !(v7 && !strcmp(v7, "1"))) return false;
 #define R19_HEAD(N) case N: k_mv_r19_head<N><<<(unsigned) W.L.n_rg, 64, sm, s>>>(W.d, y, out, os, 32 * 4352, 4352); return true
     switch (nt) {
-        R19_HEAD(1); R19_HEAD(2); R19_HEAD(3); R19_HEAD(4); R19_HEAD(5); R19_HEAD(6); R19_HEAD(8);
+        R19_HEAD(1); R19_HEAD(2); R19_HEAD(3); R19_HEAD(4); R19_HEAD(5); R19_HEAD(6); R19_HEAD(7); R19_HEAD(8);
         default: return false;
     }
 #undef R19_HEAD

@@ -12,6 +12,11 @@ static size_t r19_mv_lds(const V4Layout & L, int nt, int S, int ks, bool stock =
             static constexpr int head[] = {0, 4, 12, 4, 4, 8, 12};
             w = head[nt];
         }
+        if (S == 1 && L.N == 248320 && (nt == 7 || nt == 8)) {   // not measured: G9_R19_HEAD_CAP7 / 8 = waves a CU (4, 8, 12)
+            static const int c7 = getenv("G9_R19_HEAD_CAP7") ? atoi(getenv("G9_R19_HEAD_CAP7")) : 0;
+            static const int c8 = getenv("G9_R19_HEAD_CAP8") ? atoi(getenv("G9_R19_HEAD_CAP8")) : 0;
+            w = std::max(0, std::min(40, nt == 7 ? c7 : c8));
+        }
         if (S == 8 && L.N == 12288) {
             if (nt == 1) w = 8;
             if (nt == 2 || nt == 3 || nt == 6) w = 16;

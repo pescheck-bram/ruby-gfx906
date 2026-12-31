@@ -446,12 +446,22 @@ static bool mv_wide(const DevMat & W, int64_t m, const block_q8_1 * y, int64_t y
 
 #include "mv_wide.inc"
 
+// G9_MV_NC7=1: 7 columns of a dense Q8_0 matrix in one launch, as 5 and 6 (default: 4 + 3, a second pass over the weights)
+static bool mv_wide7(const DevMat & W, int64_t m, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s, int ks, int64_t ps) {
+    static const char * const v = getenv("G9_MV_NC7");
+    static const bool on = v && !strcmp(v, "1");
+    if (!on || g_generic || W.L.row || W.L.type != GGML_TYPE_Q8_0) return false;
+    launch_q8<GGML_TYPE_Q8_0, 7>(W, m, y, ys, out, os, ks, ps, s);
+    return true;
+}
+
 void mv_q8(const DevMat & W, int64_t m, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s, int ks, int64_t ps) {
     mv_units_load();
     const block_q8_1 * yb = (const block_q8_1 *) y;
     if (!g_generic && !W.L.row && mv_kq(W, m, y, ys, out, os, nt, waves_for(W.L), ks, ps, s)) return;   // G9_MV_KQ
     if (nt == 5 && mv_wide<5>(W, m, yb, ys, out, os, s, ks, ps)) return;
     if (nt == 6 && mv_wide<6>(W, m, yb, ys, out, os, s, ks, ps)) return;
+    if (nt == 7 && mv_wide7(W, m, yb, ys, out, os, s, ks, ps)) return;
     if (nt >= 2 && nt <= 8 && mv_q4kn(W, m, yb, ys, out, os, nt, s, ks, ps)) return;
     if (nt >= 5 && nt <= 8 && mv_wide_n(W, m, yb, ys, out, os, nt, s, ks, ps)) return;
     if (W.L.row) {   // ks is always 1 here (mv_splits)

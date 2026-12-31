@@ -4119,7 +4119,8 @@ static bool attn2_on() {
 void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
-    const bool r8 = c.qwen4 && q4_r8_on() && nt >= 1 && nt <= 5 && nt <= mv_cols_ && !attn_old_ &&
+    static const int r8_max = q4_opt("G9_R8_NT8") ? 8 : 5;   // 1: the R8 prep and R20's split and combine at 6 to 8 columns too
+    const bool r8 = c.qwen4 && q4_r8_on() && nt >= 1 && nt <= r8_max && nt <= mv_cols_ && !attn_old_ &&
         !o_.reader && (!split_ || fast_split()) && !comm_ && !rs_ && !g_q4_slots && !kvh_ && E == Q4_E && hd == 256 &&
         c.n_head == 16 && c.n_head_kv == 2 && (!idx_on_ || (c.idx_dim == 128 && c.idx_pool == 4)) &&
         M(L(il, "attn_output.weight")).quant();
