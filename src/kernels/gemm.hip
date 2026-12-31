@@ -6,6 +6,7 @@
 #include <hip/hip_fp16.h>
 #include "device.h"
 #include "mv.h"
+#include "prio.cuh"
 #include <rocblas/rocblas.h>
 #include <algorithm>
 #include <cstdlib>
@@ -1744,8 +1745,9 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         // its 32-token x 256-row blocks fill the card
         static const bool sgon = !(getenv("G9_MMQ_SG") && !strcmp(getenv("G9_MMQ_SG"), "0"));
         if (pf && pfasm && sgon && K % 128 == 0 && N >= 2048 && ks == 1)
-            k_mmq_sg<<<dim3((unsigned) ((nt + 31) / 32), (unsigned) ((N + 255) / 256)), 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, part, q8);
-        else if (pf && pfasm && K % 128 == 0) k_mmq_pf<true><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+            G9_PRIO_LAUNCH(prio_variant(PRIO_SG), PR, k_mmq_sg<PR><<<dim3((unsigned) ((nt + 31) / 32), (unsigned) ((N + 255) / 256)), 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, part, q8));
+        else if (pf && pfasm && K % 128 == 0)
+            G9_PRIO_LAUNCH(prio_variant(PRIO_PF), PR, k_mmq_pf<true, PR><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8));
         else if (pf) k_mmq_pf<false><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
         else k_mmq<1, true, true><<<grk, 256, 0, st_>>>(nullptr, nullptr, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
     } else if (g.sp == 2) {

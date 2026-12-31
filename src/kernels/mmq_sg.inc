@@ -9,7 +9,9 @@
 // (+27 %) stay on k_mmq_pf (launch: N >= 2048, no split-K).
 // Block order: groups of 8 row blocks, the token tiles inside a group (a group's weights and the tiles' activations
 // stay in L2): -12 % kernel time against plain token-fastest order. Block order only: same bits.
+// PR: the G9_PRIO variant (prio.cuh)
 #include "mmq_sg_asm.inc"
+template <int PR>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(3, 3), amdgpu_num_vgpr(84)))
 k_mmq_sg(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut so, int N, int K, int T, int kc,
          float * __restrict__ part, Q8Src q8) {
@@ -46,7 +48,7 @@ k_mmq_sg(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut
     // the L2 prefetch's per-lane token offset (lane % 32: the tile's tokens, clamped) and its last k
     const uint32_t ptb = (uint32_t) min(lane % 32, nt - 1) * kq, ptm = ptb + (uint32_t) (ke - 64);
     float acc[TB] = {};
-    G9_MMQ_SG_ASM(acc);
+    G9_MMQ_SG_ASM(PR, acc);
     const int n = n0 + lane;
     if (n >= N) return;
     if (part) {

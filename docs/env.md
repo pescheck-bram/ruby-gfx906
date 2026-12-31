@@ -175,6 +175,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
 | `G9_HC_MIX4` | 1 | With `G9_HC_PQ`, 4 hc streams: k_hc_mix_pq4, every stream's loads issued before the sums. Same bits. `0`: k_hc_mix_pq. | A/B. | default |
 | `G9_GDN_SCAN9` | 1 | With `G9_GDN_SCAN2`: k_gdn_pf_scan_c9, every full 8-token chunk as one generated asm block (`src/models/qwen3.8-27b/scan9_asm.py`; two LDS buffers, one barrier a chunk, no bank conflicts), the same instructions per step. Same bits. `0`: k_gdn_pf_scan_c2. | A/B. | default |
 | `G9_MMQ_SG` | 1 | Q8_0 v4 prompt GEMMs with N >= 2048 and no split-K (with `G9_PF_MMQ` and `G9_PF_ASM`): k_mmq_sg, lane = row and the activations in SGPRs, no LDS (`src/kernels/mmq_sg_asm.py`). k_mmq_pf's arithmetic per output, same bits; less energy per output, so faster at a power cap. `0`: k_mmq_pf. | A/B. | default |
+| `G9_PRIO` | 0 | Prefill GEMM kernels k_mmq_sg, k_mmqk_share, k_mmq_pf (asm) and k_r23_tail4 (asm): `s_setprio`, the wave's priority for its SIMD's instruction issue (`src/kernels/prio.cuh`). `1`: priority 1 in the multiply loop. `2`: 1 from the kernel's first loads on. `3`: 2 in the loop, 3 for the loads. Back to 0 after the loop and at every barrier. It moves no value: same bits. `G9_PRIO_K` (default 15) picks the kernels: 1 k_mmq_sg, 2 k_mmqk_share, 4 k_mmq_pf, 8 k_r23_tail4. | A/B, not measured on a card yet. | experimental |
 
 ## Inkling 2 Mini
 

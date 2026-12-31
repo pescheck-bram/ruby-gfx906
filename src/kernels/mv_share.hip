@@ -16,6 +16,7 @@
 #include "vecdotq.cuh"
 #include "mv.h"
 #include "mv_share.h"
+#include "prio.cuh"
 #include <algorithm>
 #include <cstdlib>
 #include <utility>
@@ -134,7 +135,11 @@ static __device__ __forceinline__ void dot(const int (&q)[16], const float (&s)[
 
 // items[blockIdx.y] = (e | nr << 16, r0), nr <= NC; out row r0 + t (os floats apart), weight row = row group * 64 + lane
 static constexpr int BW = 4;   // row groups a block
-template <ggml_type T, int NC, bool R11>
+// PR: the G9_PRIO variant (prio.cuh). 1: priority 1 from the first barrier to the end of the k loop. 2: also for the first
+// loads (weights, activations into LDS). 3: 2 in the k loop, 3 for the first loads and every weight load. Each barrier is issued at 0. What a wave at the barrier waits
+// for is the last wave's sums and its LDS stores of the next block's activations: both inside the raised part, in every
+// variant, so no wave at 0 holds up a barrier. Otherwise a wave waits only for its own loads.
+template <ggml_type T, int NC, bool R11, int PR = 0>
 __global__ void __launch_bounds__(64 * BW) __attribute__((amdgpu_waves_per_eu(2))) k_mmqk_share(const uint8_t * __restrict__ W0, size_t mat_bytes,
         const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os, int N, int nsb, size_t rg_bytes) {
     constexpr int NCH = SB<T>::NCH, TR = 4 * BW, NP = 2 * ((NC + TR - 1) / TR), LB = NC * 72;   // TR: rows a pass, NP: passes
@@ -165,17 +170,24 @@ __global__ void __launch_bounds__(64 * BW) __attribute__((amdgpu_waves_per_eu(2)
     for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
     const int nk = nsb * NCH, m0 = (2 << 16) | __builtin_amdgcn_readfirstlane((int) (size_t) (__attribute__((address_space(3))) int *) ly);
     Regs<T, R11> r;
+    if constexpr (PR == 2) G9_SETPRIO(1);
+    if constexpr (PR == 3) G9_SETPRIO(3);
     load<T, R11, 0>(sb, lane, r);
 #pragma unroll
     for (int p = 0; p < NP; ++p) { y_load(0, p); y_store(0, p); }
+    if constexpr (PR >= 2) G9_SETPRIO(0);
     __syncthreads();
+    if constexpr (PR == 1 || PR == 2) G9_SETPRIO(1);
+    if constexpr (PR == 3) G9_SETPRIO(2);
     int q[16]; float sc[4];
     // chunk c of the superblock (k: of the item): decode it, then ask for the next one's weights
     const auto weights = [&]<int c>(int k) __attribute__((always_inline)) {
         decode<T, R11, c>(r, q, sc);
         constexpr int n = (c + 1) % NCH;
         if constexpr (n == 0) sb += SB<T>::W * 256;
+        if constexpr (PR == 3) G9_SETPRIO(3);
         if (k + 1 < nk) load<T, R11, n>(sb, lane, r);
+        if constexpr (PR == 3) G9_SETPRIO(2);
     };
     // its sums, and a quarter of the next block's activations (that buffer's last readers passed the barrier before this block)
     const auto sums = [&](int k, int c) __attribute__((always_inline)) {
@@ -197,7 +209,12 @@ __global__ void __launch_bounds__(64 * BW) __attribute__((amdgpu_waves_per_eu(2)
         if (more) {
 #pragma unroll
             for (int p = 0; p < NP; ++p) if (c == p) y_store(m + 1, p);
-            if (c == 3) __syncthreads();
+            if (c == 3) {
+                if constexpr (PR) G9_SETPRIO(0);
+                __syncthreads();
+                if constexpr (PR == 1 || PR == 2) G9_SETPRIO(1);
+                if constexpr (PR == 3) G9_SETPRIO(2);
+            }
         }
     };
     const auto chunks = std::make_integer_sequence<int, NCH>();
@@ -213,6 +230,7 @@ __global__ void __launch_bounds__(64 * BW) __attribute__((amdgpu_waves_per_eu(2)
         for (int k = 0; k < nk; k += NCH)
             [&]<int... c>(std::integer_sequence<int, c...>) __attribute__((always_inline)) { ([&] { weights.template operator()<c>(k + c); sums(k + c, c % 4); }(), ...); }(chunks);
     }
+    if constexpr (PR) G9_SETPRIO(0);
     const int row = rg * 64 + lane;
     if (row >= N) return;
     float * o = out + (int64_t) it.y * os + row;
@@ -227,7 +245,8 @@ template <ggml_type T, int NC, bool R11>
 static void launch(const V4Layout & L, const void * W, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
     for (int i = 0; i < n; i += 65535) {   // grid y <= 65535
         const dim3 grid((unsigned) (L.n_rg + BW - 1) / BW, (unsigned) std::min(65535, n - i));
-        k_mmqk_share<T, NC, R11><<<grid, 64 * BW, 0, s>>>((const uint8_t *) W, L.mat_bytes, it + i, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes);
+        G9_PRIO_LAUNCH(prio_variant(PRIO_SHARE), PR, k_mmqk_share<T, NC, R11, PR><<<grid, 64 * BW, 0, s>>>((const uint8_t *) W, L.mat_bytes, it + i, y, ys, out, os,
+                                                                                         (int) L.N, (int) L.nsb_full, L.rg_bytes));
     }
 }
 

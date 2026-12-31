@@ -66,7 +66,7 @@ __device__ __forceinline__ void pf_q8_store(const PfQ8 & p, int4 (*lw)[KS / 16 +
     lxd[tid % KB][tid / KB] = p.rd;
 }
 
-template <bool ASM>
+template <bool ASM, int PR = 0>   // PR: the G9_PRIO variant of the asm block (prio.cuh)
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(2, 2), amdgpu_num_vgpr(128)))
 k_mmq_pf(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut so, int N, int K, int T, int swz, int kc,
          float * __restrict__ part, Q8Src q8) {
@@ -118,7 +118,7 @@ k_mmq_pf(const int8_t * __restrict__ xq, const float * __restrict__ xd, SplitOut
         const uint32_t swl = (kl / 64) * 4352u, sxl = kl, sdl = kl / 8u;
         {
             const uint32_t od = odb;
-            G9_MMQ_PF_ASM(acc);
+            G9_MMQ_PF_ASM(PR, acc);
         }
     } else {
         PfQ8 p = pf_q8_load(wb, wo, kb, xq, xd, ox0, ox1, od);
